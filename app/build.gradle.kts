@@ -14,15 +14,36 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val origin = providers.gradleProperty("cadOrigin").getOrElse("https://sistema911.13.185.64.52.sslip.io").trimEnd('/')
+        require(origin.startsWith("https://")) { "cadOrigin debe usar https://" }
+        buildConfigField("String", "CAD_ORIGIN", "\"$origin\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        if (providers.gradleProperty("releaseStoreFile").isPresent) {
+            create("release") {
+                storeFile = file(providers.gradleProperty("releaseStoreFile").get())
+                storePassword = providers.gradleProperty("releaseStorePassword").get()
+                keyAlias = providers.gradleProperty("releaseKeyAlias").get()
+                keyPassword = providers.gradleProperty("releaseKeyPassword").get()
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (providers.gradleProperty("releaseStoreFile").isPresent) signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {
@@ -39,8 +60,8 @@ dependencies {
     implementation(libs.androidx.appcompat)
     implementation(libs.material)
     implementation(libs.androidx.activity)
-    implementation(libs.androidx.constraintlayout)
     testImplementation(libs.junit)
+    testImplementation(libs.json)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }

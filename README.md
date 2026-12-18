@@ -10,7 +10,9 @@ Aplicación móvil Android para unidades de campo (ambulancia, patrulla, bombero
 
 - **Login con cuenta individual de unidad** — el JWT queda cifrado en el dispositivo con Android Keystore; nunca se guarda la contraseña.
 - **Vinculación automática de unidad** — la unidad se resuelve desde el token (`GET /units/me`); si la cuenta no tiene unidad asignada, se muestra un aviso claro.
-- **Despacho entrante** — banner destacado, sonido, vibración repetida y notificación persistente hasta aceptar o rechazar.
+- **Despacho entrante** — banner destacado, sonido por canal de alarma (audible aunque el teléfono esté en silencio), vibración repetida y notificación persistente hasta aceptar o rechazar. Con el teléfono bloqueado la alerta se abre a pantalla completa mostrando solo una tarjeta mínima (folio, prioridad y tipo) hasta desbloquear.
+- **Avisos del teléfono** — tarjeta en el panel que detecta y ofrece corregir: permiso de ubicación, ubicación aproximada vs. precisa, ubicación apagada, notificaciones desactivadas, alertas a pantalla completa bloqueadas, ahorro de batería y sesión próxima a vencer.
+- **Avisos de sesión** — notificaciones cuando la sesión vence (el GPS se detiene) o está por vencer.
 - **Estados operativos** — botones grandes y táctiles que respetan las reglas del backend:
   - Sin asignación → `DISPONIBLE` / `FUERA_DE_SERVICIO`
   - Con asignación → `EN_CAMINO` / `EN_SITIO`
@@ -57,7 +59,7 @@ Consola libera la unidad ──► incidente_detalle desaparece
 | Lenguaje | Kotlin |
 | UI | Views nativos, AppCompat + Material 3 |
 | Mapa | osmdroid 6.1.20 (tiles OpenStreetMap) |
-| Realtime | socket.io-client 2.1.1 (compatible con Socket.IO v4) |
+| Realtime | socket.io-client 2.1.2 (compatible con Socket.IO v4) |
 | HTTP | `HttpURLConnection` nativo con wrapper de Bearer token |
 | GPS | `LocationManager` + servicio en primer plano (`location`) |
 | Seguridad | Android Keystore (AES/GCM) para el token |
@@ -90,12 +92,25 @@ La app consume un backend externo (NestJS + PostgreSQL/PostGIS) — **no incluid
 | `POST` | `/api/units/me/status` | Cambio de estado operativo |
 | `POST` | `/api/units/me/location` | Reporte de GPS `{latitud, longitud}` |
 | `POST` | `/api/units/me/respond` | Aceptar / rechazar despacho `{accept: bool}` |
-| `GET`  | `/api/incidents/:id` | Detalle del incidente |
 | `POST` | `/api/incidents/:id/notes` | Nota de campo `{text}` |
 | `PATCH`| `/api/incidents/:id/status` | Finalizar incidente `{status:"RESUELTO"}` |
 | Socket.IO | `units:changed`, `incidents:changed` | Refresco en tiempo real |
 
-> La URL del servidor está centralizada en `CadApi.ORIGIN`.
+> El detalle del incidente llega dentro de `incidente_detalle` en `/units/me`; no se consulta por separado.
+>
+> El origen del backend se define con la propiedad de Gradle `cadOrigin` (se compila en `BuildConfig.CAD_ORIGIN`). Por defecto es `https://sistema911.13.185.64.52.sslip.io`. Para apuntar a otro servidor:
+>
+> ```powershell
+> .\gradlew.bat :app:assembleDebug -PcadOrigin=https://otro-servidor.ejemplo.com
+> ```
+>
+> o agrégalo en `%USERPROFILE%\.gradle\gradle.properties`:
+>
+> ```properties
+> cadOrigin=https://otro-servidor.ejemplo.com
+> ```
+>
+> Debe ser `https://` (la compilación falla en caso contrario).
 
 ## Requisitos de compilación
 
@@ -119,13 +134,30 @@ Para instalarlo por USB con `adb`:
 adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
+## Versión release
+
+El APK release usa R8 (`isMinifyEnabled` + `isShrinkResources`). La firma se configura solo con propiedades de Gradle — **nunca se guardan en el repositorio**. En `%USERPROFILE%\.gradle\gradle.properties`:
+
+```properties
+releaseStoreFile=C:\\ruta\\a\\tu-keystore.jks
+releaseStorePassword=...
+releaseKeyAlias=...
+releaseKeyPassword=...
+```
+
+```powershell
+.\gradlew.bat :app:assembleRelease
+```
+
+El APK firmado queda en `app/build/outputs/apk/release/app-release.apk`. Sin las propiedades, el APK release se genera sin firmar.
+
 ## Verificación
 
 ```powershell
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ```
 
-Incluye pruebas unitarias de las reglas operativas (despacho pendiente, estados permitidos, payload de notas y de finalización).
+Incluye pruebas unitarias de las reglas operativas (despacho pendiente, estados permitidos, payload de notas y de finalización). El workflow de CI (`.github/workflows/android.yml`) ejecuta la misma verificación en cada push a `main` y en cada pull request.
 
 ## Notas de seguridad y operación
 

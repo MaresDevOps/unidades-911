@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="black">#FF000000</color>
-    <color name="white">#FFFFFFFF</color>
+    <color name="cad_navy">#0A121F</color>
+    <color name="cad_panel">#142133</color>
+    <color name="cad_ink">#E6EEF8</color>
+    <color name="cad_muted">#9DB0C7</color>
+    <color name="cad_teal">#2CD1B1</color>
+    <color name="cad_button">#23354C</color>
+    <color name="cad_error">#FFA696</color>
+    <color name="cad_warning_bg">#462F18</color>
+    <color name="cad_warning">#FFD380</color>
+    <color name="cad_priority">#FFC073</color>
 </resources>

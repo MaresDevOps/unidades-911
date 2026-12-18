@@ -1,23 +1,30 @@
 package mares.practica.phone_unidades_911
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
+import android.location.LocationManager
+import android.net.Uri
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.InputType
 import android.view.View
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
+import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
@@ -31,6 +38,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
+private data class PhoneNotice(val key: String, val text: String, val label: String = "", val action: (() -> Unit)? = null)
+
 class MainActivity : AppCompatActivity() {
     private lateinit var session: SessionStore
     private lateinit var root: LinearLayout
@@ -39,16 +48,31 @@ class MainActivity : AppCompatActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private var map: MapView? = null
+    private var marker: Marker? = null
+    private var scroll: ScrollView? = null
+    private var statusLine: TextView? = null
+    private var syncLine: TextView? = null
+    private var mapCaption: TextView? = null
     private var tab = "Inicio"
     private var busy = false
     private var loginVisible = false
     private var rendered = ""
-    private val ink = Color.rgb(230, 238, 248)
-    private val muted = Color.rgb(157, 176, 199)
-    private val navy = Color.rgb(10, 18, 31)
-    private val panel = Color.rgb(20, 33, 51)
-    private val teal = Color.rgb(44, 209, 177)
-    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+    private var renderedTab = ""
+    private val ink by lazy { getColor(R.color.cad_ink) }
+    private val muted by lazy { getColor(R.color.cad_muted) }
+    private val navy by lazy { getColor(R.color.cad_navy) }
+    private val panel by lazy { getColor(R.color.cad_panel) }
+    private val teal by lazy { getColor(R.color.cad_teal) }
+    private val liveListener: () -> Unit = {
+        if (session.token().isBlank()) {
+            if (!loginVisible) login(getString(R.string.session_expired_login))
+        } else if (!loginVisible) renderDashboard()
+    }
+    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        if (result.containsKey(Manifest.permission.ACCESS_FINE_LOCATION) && result[Manifest.permission.ACCESS_FINE_LOCATION] != true &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) blockedDialog { appDetails() }
+        else if (Build.VERSION.SDK_INT >= 33 && result[Manifest.permission.POST_NOTIFICATIONS] == false &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) blockedDialog { notificationSettings() }
         startTracking(); renderDashboard(true)
     }
     private val ticker = object : Runnable {
@@ -60,23 +84,28 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         session = SessionStore(this)
-        Configuration.getInstance().userAgentValue = "$packageName/1.0"
+        Configuration.getInstance().userAgentValue = "$packageName/${BuildConfig.VERSION_NAME}"
         tab = savedInstanceState?.getString("tab") ?: "Inicio"
         if (session.token().isBlank()) login() else { renderDashboard(true); requestTracking() }
     }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!loginVisible && session.token().isNotBlank()) { renderDashboard(true); refresh() }
+    }
     override fun onStart() {
         super.onStart()
-        LiveUnit.listener = {
-            if (session.token().isBlank()) {
-                if (!loginVisible) login("Tu sesión venció. Inicia sesión nuevamente.")
-            } else if (!loginVisible) renderDashboard()
-        }
+        LiveUnit.listener = liveListener
         handler.post(ticker)
-        if (!loginVisible && session.token().isNotBlank()) { renderDashboard(); refresh() }
+        if (!loginVisible && session.token().isNotBlank()) {
+            if (hasLocation()) startTracking()
+            renderDashboard(); refresh()
+        }
         map?.onResume()
     }
     override fun onStop() {
-        LiveUnit.listener = null; handler.removeCallbacks(ticker); map?.onPause()
+        if (LiveUnit.listener === liveListener) LiveUnit.listener = null
+        handler.removeCallbacks(ticker); map?.onPause()
         if (!hasLocation()) DispatchAlert.stop()
         super.onStop()
     }
@@ -96,7 +125,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun button(parent: LinearLayout, title: String, accent: Boolean = false, action: () -> Unit): Button = Button(this).apply {
         text = title; isAllCaps = false; textSize = 16f; minHeight = dp(56)
-        setTextColor(if (accent) navy else ink); backgroundTintList = android.content.res.ColorStateList.valueOf(if (accent) teal else Color.rgb(35, 53, 76))
+        setTextColor(if (accent) navy else ink); backgroundTintList = android.content.res.ColorStateList.valueOf(if (accent) teal else getColor(R.color.cad_button))
         parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }); setOnClickListener { action() }
     }
     private fun input(parent: LinearLayout, hintText: String, secret: Boolean = false): EditText = EditText(this).apply {
@@ -106,7 +135,8 @@ class MainActivity : AppCompatActivity() {
         parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
     }
     private fun shell(title: String) {
-        map?.onPause(); map?.onDetach(); map = null
+        map?.onPause(); map?.onDetach(); map = null; marker = null
+        statusLine = null; syncLine = null; mapCaption = null
         root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(navy); setPadding(dp(20), dp(12), dp(20), dp(12)) }
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
@@ -123,216 +153,315 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(dp(64), dp(64)).apply { marginEnd = dp(12) })
         val wordmark = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         brand.addView(wordmark, LinearLayout.LayoutParams(-1, -2))
-        text(wordmark, "911 UNIDADES", 18f, teal, true)
-        text(wordmark, "OPERACIÓN EN CAMPO", 10f, muted, true)
+        text(wordmark, getString(R.string.brand_title), 18f, teal, true)
+        text(wordmark, getString(R.string.brand_subtitle), 10f, muted, true)
         text(root, title, 29f, ink, true)
-        connection = text(root, "Centro de atención y despacho", 12f, muted)
-        val scroll = ScrollView(this).apply { isFillViewport = true }
+        connection = text(root, getString(R.string.header_default), 12f, muted)
+        scroll = ScrollView(this).apply { isFillViewport = true }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(content)
+        scroll?.addView(content)
     }
     private fun login(message: String = "") {
-        loginVisible = true; busy = false; rendered = ""
-        shell("Tu unidad.\nSiempre conectada.")
+        loginVisible = true; busy = false; rendered = ""; renderedTab = ""
+        showOverLockScreen(false)
+        shell(getString(R.string.login_title))
         val card = column(content, panel)
-        text(card, "Acceso operativo", 22f, ink, true)
-        text(card, "Usa tu cuenta individual. La consola vincula automáticamente tu unidad.", 14f, muted)
-        val username = input(card, "Usuario").apply { setText(session.username()) }
-        val password = input(card, "Contraseña", true)
-        val error = text(card, message, 14f, Color.rgb(255, 166, 150))
+        text(card, getString(R.string.login_access), 22f, ink, true)
+        text(card, getString(R.string.login_hint), 14f, muted)
+        val username = input(card, getString(R.string.login_user)).apply { setText(session.username()) }
+        val password = input(card, getString(R.string.login_pass), true)
+        val error = text(card, message, 14f, getColor(R.color.cad_error))
         lateinit var submit: Button
-        submit = button(card, "Iniciar turno", true) {
+        submit = button(card, getString(R.string.login_submit), true) {
             val user = username.text.toString().trim()
             val pass = password.text.toString()
-            if (user.isBlank() || pass.isBlank()) { error.text = "Escribe usuario y contraseña."; return@button }
-            submit.isEnabled = false; error.text = "Conectando de forma segura…"
+            if (user.isBlank() || pass.isBlank()) { error.text = getString(R.string.login_empty); return@button }
+            submit.isEnabled = false; error.text = getString(R.string.login_connecting)
             worker.execute {
                 try {
                     val response = JSONObject(CadApi.request("/auth/login", method = "POST", body = JSONObject().put("username", user).put("password", pass)))
                     val token = response.getString("token")
-                    require(token.isNotBlank()) { "El servidor no devolvió un token válido." }
+                    require(token.isNotBlank()) { getString(R.string.login_no_token) }
                     val account = response.getJSONObject("user")
-                    require(!account.isNull("unidad_id") && account.optString("unidad_id").isNotBlank()) {
-                        "Esta cuenta no tiene unidad asignada. Un administrador debe vincularla desde la consola."
-                    }
+                    require(!account.isNull("unidad_id") && account.optString("unidad_id").isNotBlank()) { getString(R.string.login_no_unit) }
                     val unit = CadApi.myUnit(token)
                     if (!isDestroyed) {
                         session.save(token, unit.optString("codigo"), user)
                         handler.post {
                             if (!isDestroyed) {
+                                SessionNotice.cancel(this)
                                 LiveUnit.reset(); LiveUnit.publish(this, unit)
                                 password.text.clear(); loginVisible = false; renderDashboard(true); requestTracking()
                             }
                         }
                     }
                 } catch (failure: Exception) {
-                    handler.post { submit.isEnabled = true; error.text = if (failure is ApiFailure && failure.status == 401) "Usuario o contraseña incorrectos." else failure.message ?: "No fue posible conectar." }
+                    handler.post { submit.isEnabled = true; error.text = if (failure is ApiFailure && failure.status == 401) getString(R.string.login_bad_credentials) else describe(failure) }
                 }
             }
         }
-        text(content, "Conexión cifrada · Sin telefonía ni SIP\nEl despacho y la liberación se controlan desde la consola.", 13f, muted)
+        text(content, getString(R.string.login_footer), 13f, muted)
     }
     private fun hasLocation() = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    private fun hasFineLocation() = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
     private fun requestTracking() {
         val needed = mutableListOf<String>()
         if (!hasLocation()) { needed += Manifest.permission.ACCESS_FINE_LOCATION; needed += Manifest.permission.ACCESS_COARSE_LOCATION }
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed += Manifest.permission.POST_NOTIFICATIONS
         if (needed.isEmpty()) startTracking() else permissions.launch(needed.toTypedArray())
     }
+    private fun requestLocation() {
+        val ask = { permissions.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) }
+        if (shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            AlertDialog.Builder(this).setTitle(getString(R.string.permiso_titulo)).setMessage(getString(R.string.permiso_rationale))
+                .setNegativeButton(getString(R.string.ahora_no), null).setPositiveButton(getString(R.string.continuar)) { _, _ -> ask() }.show()
+        } else ask()
+    }
+    private fun blockedDialog(open: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(getString(R.string.permiso_bloqueado_titulo)).setMessage(getString(R.string.permiso_bloqueado))
+            .setNegativeButton(getString(R.string.ahora_no), null).setPositiveButton(getString(R.string.abrir_ajustes)) { _, _ -> open() }.show()
+    }
+    private fun appDetails() {
+        try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri())) } catch (_: android.content.ActivityNotFoundException) {}
+    }
+    private fun settings(action: String) {
+        try { startActivity(Intent(action)) } catch (_: android.content.ActivityNotFoundException) { appDetails() }
+    }
+    private fun notificationSettings() {
+        if (Build.VERSION.SDK_INT >= 26) try {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)); return
+        } catch (_: android.content.ActivityNotFoundException) {}
+        appDetails()
+    }
+    private fun askNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            permissions.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) else notificationSettings()
+    }
     private fun startTracking() {
         if (hasLocation() && session.token().isNotBlank()) ContextCompat.startForegroundService(this, Intent(this, TrackingService::class.java))
-        else { LiveUnit.gps = "Sin permiso GPS · solo actualización en pantalla"; refresh() }
+        else { LiveUnit.gps = getString(R.string.gps_sin_permiso_pantalla); refresh() }
+    }
+    private fun pendingDispatch() = LiveUnit.unit?.let { UnitRules.pending(it, session.acceptedKey()) } == true
+    private fun locked() = pendingDispatch() && Build.VERSION.SDK_INT >= 27 && getSystemService(KeyguardManager::class.java).isKeyguardLocked
+    private fun showOverLockScreen(pending: Boolean) {
+        if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(pending); setTurnScreenOn(pending) }
+    }
+    private fun notices(): List<PhoneNotice> {
+        val items = mutableListOf<PhoneNotice>()
+        if (!hasLocation()) items += PhoneNotice("permiso", getString(R.string.notice_permiso), getString(R.string.notice_permiso_btn)) { requestLocation() }
+        else if (!hasFineLocation()) items += PhoneNotice("aproximada", getString(R.string.notice_aproximada), getString(R.string.notice_aproximada_btn)) { requestLocation() }
+        if (hasLocation() && !LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java)))
+            items += PhoneNotice("apagada", getString(R.string.notice_apagada), getString(R.string.notice_apagada_btn)) { settings(Settings.ACTION_LOCATION_SOURCE_SETTINGS) }
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled())
+            items += PhoneNotice("notificaciones", getString(R.string.notice_notificaciones), getString(R.string.notice_notificaciones_btn)) { askNotifications() }
+        if (Build.VERSION.SDK_INT >= 34 && !getSystemService(NotificationManager::class.java).canUseFullScreenIntent())
+            items += PhoneNotice("pantalla", getString(R.string.notice_pantalla), getString(R.string.notice_pantalla_btn)) {
+                try { startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, "package:$packageName".toUri())) } catch (_: android.content.ActivityNotFoundException) { appDetails() }
+            }
+        if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName))
+            items += PhoneNotice("bateria", getString(R.string.notice_bateria), getString(R.string.notice_bateria_btn)) { settings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS) }
+        val expiry = session.expiryMillis()
+        if (SessionRules.expiresSoon(expiry, System.currentTimeMillis()))
+            items += PhoneNotice("sesion", getString(R.string.notice_sesion, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(expiry ?: 0L))))
+        return items
     }
     private fun renderDashboard(force: Boolean = false) {
         if (loginVisible || isFinishing || isDestroyed) return
         val unit = LiveUnit.unit
-        val signature = "${unit}|${LiveUnit.error}|${LiveUnit.connected}|${LiveUnit.gps}|${LiveUnit.banner}|$tab|$busy"
-        if (!force && signature == rendered) return
+        val signature = "${UnitRules.renderKey(unit)}|${LiveUnit.error}|${LiveUnit.banner}|$tab|$busy|${locked()}|${session.acceptedKey()}|${notices().joinToString(",") { it.key }}"
+        if (!force && signature == rendered) { updateLive(); return }
         rendered = signature
+        showOverLockScreen(pendingDispatch())
+        val scrollY = if (tab == renderedTab) scroll?.scrollY ?: 0 else 0
+        renderedTab = tab
         shell(unit?.optString("codigo")?.ifBlank { session.code() } ?: session.code())
-        connection.text = "${if (LiveUnit.connected) "● En vivo" else "● Respaldo cada 15 s"} · ${session.username()}" 
-        if (LiveUnit.error.isNotBlank()) text(content, LiveUnit.error + "\nLos datos mostrados pueden estar desactualizados.", 14f, Color.rgb(255, 166, 150))
+        if (locked()) { lockedDispatch(unit!!); updateLive(); return }
+        val items = notices()
+        if (items.isNotEmpty()) {
+            val card = column(content, panel)
+            text(card, getString(R.string.avisos_title), 12f, muted, true)
+            items.forEach { notice ->
+                text(card, notice.text, 14f)
+                notice.action?.let { action -> button(card, notice.label) { action() } }
+            }
+        }
+        if (LiveUnit.error.isNotBlank()) text(content, getString(R.string.error_stale, LiveUnit.error), 14f, getColor(R.color.cad_error))
         if (LiveUnit.banner.isNotBlank()) {
-            val banner = column(content, Color.rgb(70, 47, 24))
-            text(banner, LiveUnit.banner, 18f, Color.rgb(255, 211, 128), true)
-            if (unit == null || !UnitRules.pending(unit, session.acceptedKey())) button(banner, "Entendido") { LiveUnit.banner = ""; renderDashboard(true) }
+            val banner = column(content, getColor(R.color.cad_warning_bg))
+            text(banner, LiveUnit.banner, 18f, getColor(R.color.cad_warning), true)
+            if (unit == null || !UnitRules.pending(unit, session.acceptedKey())) button(banner, getString(R.string.banner_ok)) { LiveUnit.banner = ""; renderDashboard(true) }
         }
         val status = column(content, panel)
-        text(status, "ESTADO OPERATIVO", 12f, muted, true)
-        text(status, label(unit?.optString("estado") ?: "CONECTANDO"), 24f, teal, true)
-        text(status, "${unit?.optString("tipo")?.let(::label).orEmpty()} · ${LiveUnit.gps}", 13f, muted)
-        if (LiveUnit.updated > 0) text(status, "Última sincronización ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(LiveUnit.updated))}", 12f, muted)
-        if (!hasLocation()) button(status, "Activar ubicación") { requestTracking() }
+        text(status, getString(R.string.estado_operativo), 12f, muted, true)
+        text(status, label(unit?.optString("estado") ?: getString(R.string.estado_conectando)), 24f, teal, true)
+        statusLine = text(status, "", 13f, muted)
+        syncLine = text(status, "", 12f, muted)
         if (unit != null) {
             dispatchResponse(unit)
             when (tab) { "Inicio" -> home(unit); "Incidente" -> incident(unit); else -> history(unit) }
-        } else text(content, "Buscando tu unidad…", 18f)
+        } else text(content, getString(R.string.buscando_unidad), 18f)
         val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         root.addView(nav)
-        listOf("Inicio", "Incidente", "Historial").forEach { name ->
+        listOf("Inicio" to R.string.tab_inicio, "Incidente" to R.string.tab_incidente, "Historial" to R.string.tab_historial).forEach { (name, label) ->
             val item = TextView(this).apply {
-                text = name; textSize = 14f; gravity = android.view.Gravity.CENTER; minHeight = dp(52)
+                text = getString(label); textSize = 14f; gravity = android.view.Gravity.CENTER; minHeight = dp(52)
                 setTextColor(if (tab == name) teal else muted); setTypeface(null, if (tab == name) Typeface.BOLD else Typeface.NORMAL)
                 setOnClickListener { tab = name; renderDashboard(true) }
             }
             nav.addView(item, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        button(content, "Actualizar") { refresh() }.isEnabled = !busy
-        button(content, "Cerrar turno y detener GPS") {
-            AlertDialog.Builder(this).setTitle("¿Cerrar turno?").setMessage("Se detendrá el GPS de este teléfono. Esto no cambia el estado ni libera la unidad en la consola.")
-                .setNegativeButton("Cancelar", null).setPositiveButton("Cerrar sesión") { _, _ ->
-                    stopService(Intent(this, TrackingService::class.java)); session.clear(); LiveUnit.reset(); login()
+        button(content, getString(R.string.actualizar)) { refresh() }.isEnabled = !busy
+        button(content, getString(R.string.cerrar_turno)) {
+            AlertDialog.Builder(this).setTitle(getString(R.string.cerrar_turno_titulo)).setMessage(getString(R.string.cerrar_turno_msg))
+                .setNegativeButton(getString(R.string.cancelar), null).setPositiveButton(getString(R.string.cerrar_sesion)) { _, _ ->
+                    stopService(Intent(this, TrackingService::class.java)); SessionNotice.cancel(this); session.clear(); LiveUnit.reset(); login()
                 }.show()
+        }
+        scroll?.post { scroll?.scrollTo(0, scrollY) }
+        updateLive()
+    }
+    private fun updateLive() {
+        connection.text = getString(R.string.connection_status, getString(if (LiveUnit.connected) R.string.conn_live else R.string.conn_fallback), session.username())
+        statusLine?.text = getString(R.string.status_line, LiveUnit.unit?.optString("tipo")?.let(::label).orEmpty(), LiveUnit.gps.ifBlank { getString(R.string.gps_sin_iniciar) })
+        syncLine?.text = if (LiveUnit.updated > 0) getString(R.string.ultima_sync, SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(LiveUnit.updated))) else ""
+        val coordinates = LiveUnit.unit?.let(UnitRules::coordinates)
+        if (coordinates != null && marker != null) {
+            val (lat, lon) = coordinates
+            marker?.position = GeoPoint(lat, lon)
+            map?.controller?.setCenter(GeoPoint(lat, lon))
+            map?.invalidate()
+            mapCaption?.text = getString(R.string.map_caption, "$lat", "$lon")
+        }
+    }
+    private fun lockedDispatch(unit: JSONObject) {
+        val detail = unit.optJSONObject("incidente_detalle")
+        val card = column(content, getColor(R.color.cad_warning_bg))
+        text(card, getString(R.string.despacho_pendiente), 18f, getColor(R.color.cad_warning), true)
+        text(card, getString(R.string.folio_prioridad, detail?.optString("folio").orEmpty(), detail?.optString("prioridad").orEmpty()), 20f, ink, true)
+        text(card, label(detail?.optString("tipo_incidente").orEmpty()))
+        text(card, getString(R.string.despacho_locked_hint), 14f, muted)
+        button(card, getString(R.string.despacho_locked_btn), true) {
+            val keyguard = getSystemService(KeyguardManager::class.java)
+            if (Build.VERSION.SDK_INT >= 27 && keyguard.isKeyguardLocked) {
+                keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() { renderDashboard(true) }
+                    override fun onDismissError() { renderDashboard(true) }
+                    override fun onDismissCancelled() { renderDashboard(true) }
+                })
+            } else renderDashboard(true)
         }
     }
     private fun dispatchResponse(unit: JSONObject) {
         if (!UnitRules.pending(unit, session.acceptedKey())) return
         val detail = unit.optJSONObject("incidente_detalle") ?: return
-        val card = column(content, Color.rgb(70, 47, 24))
-        text(card, "DESPACHO PENDIENTE", 18f, Color.rgb(255, 211, 128), true)
-        text(card, "${detail.optString("folio")} · ${detail.optString("prioridad")}", 20f, ink, true)
-        text(card, "${label(detail.optString("tipo_incidente"))}\n${detail.optString("direccion")}\n${detail.optString("municipio")}")
-        text(card, "Ciudadano: ${detail.optString("ciudadano")}\nTeléfono: ${detail.optString("telefono")}", 14f, muted)
-        button(card, "ACEPTAR DESPACHO", true) { respond(unit, true) }.isEnabled = !busy && LiveUnit.error.isBlank()
-        button(card, "RECHAZAR DESPACHO") {
-            AlertDialog.Builder(this).setTitle("¿Rechazar despacho?").setMessage("La consola podrá reasignarlo y tu unidad volverá a disponible.")
-                .setNegativeButton("Cancelar", null).setPositiveButton("Rechazar") { _, _ -> respond(unit, false) }.show()
+        val card = column(content, getColor(R.color.cad_warning_bg))
+        text(card, getString(R.string.despacho_pendiente), 18f, getColor(R.color.cad_warning), true)
+        text(card, getString(R.string.folio_prioridad, detail.optString("folio"), detail.optString("prioridad")), 20f, ink, true)
+        text(card, getString(R.string.despacho_detalle, label(detail.optString("tipo_incidente")), detail.optString("direccion"), detail.optString("municipio")))
+        text(card, getString(R.string.despacho_ciudadano, detail.optString("ciudadano"), detail.optString("telefono")), 14f, muted)
+        button(card, getString(R.string.aceptar_despacho), true) { respond(unit, true) }.isEnabled = !busy && LiveUnit.error.isBlank()
+        button(card, getString(R.string.rechazar_despacho)) {
+            AlertDialog.Builder(this).setTitle(getString(R.string.rechazar_titulo)).setMessage(getString(R.string.rechazar_msg))
+                .setNegativeButton(getString(R.string.cancelar), null).setPositiveButton(getString(R.string.rechazar)) { _, _ -> respond(unit, false) }.show()
         }.isEnabled = !busy && LiveUnit.error.isBlank()
     }
     private fun respond(unit: JSONObject, accept: Boolean) {
         val key = UnitRules.dispatchKey(unit)
         if (key != LiveUnit.unit?.let(UnitRules::dispatchKey)) { refresh(); return }
-        mutate("/units/me/respond", "POST", JSONObject().put("accept", accept), response = true) { success ->
+        mutate("/units/me/respond", "POST", JSONObject().put("accept", accept), response = true, persist = { session.acceptDispatch(key) }) { success ->
             if (success) {
-                session.acceptDispatch(key)
                 DispatchAlert.stop()
-                LiveUnit.banner = if (accept) "Despacho aceptado" else "Despacho rechazado"
+                LiveUnit.banner = getString(if (accept) R.string.despacho_aceptado else R.string.despacho_rechazado)
                 renderDashboard(true)
             }
         }
     }
     private fun stateButtons(unit: JSONObject) {
         if (IncidentRules.isTerminal(unit.optJSONObject("incidente_detalle")?.optString("estado").orEmpty())) {
-            text(content, "Incidente finalizado. La consola debe confirmar la liberación de la unidad.", 15f, muted)
+            text(content, getString(R.string.incidente_finalizado), 15f, muted)
             return
         }
         val pending = UnitRules.pending(unit, session.acceptedKey())
-        if (pending) { text(content, "Responde al despacho antes de cambiar el estado.", 14f, muted); return }
-        text(content, "Actualizar estado", 18f, ink, true)
+        if (pending) { text(content, getString(R.string.responde_despacho), 14f, muted); return }
+        text(content, getString(R.string.actualizar_estado), 18f, ink, true)
         UnitRules.states(unit.optJSONObject("incidente_detalle") != null, pending).forEach { state ->
             button(content, label(state), state == "EN_CAMINO" || state == "DISPONIBLE") {
-                AlertDialog.Builder(this).setTitle("¿Cambiar a ${label(state)}?").setMessage("El cambio se enviará a la consola y quedará auditado con tu usuario.")
-                    .setNegativeButton("Cancelar", null).setPositiveButton("Confirmar") { _, _ -> mutate("/units/me/status", "POST", JSONObject().put("status", state)) }.show()
+                AlertDialog.Builder(this).setTitle(getString(R.string.cambiar_estado_titulo, label(state))).setMessage(getString(R.string.cambiar_estado_msg))
+                    .setNegativeButton(getString(R.string.cancelar), null).setPositiveButton(getString(R.string.confirmar)) { _, _ -> mutate("/units/me/status", "POST", JSONObject().put("status", state)) }.show()
             }.isEnabled = !busy && state != unit.optString("estado") && LiveUnit.error.isBlank()
         }
         if (unit.optJSONObject("incidente_detalle") != null && incidentId(unit) != null) {
-            text(content, "Cierre de atención", 18f, ink, true)
-            text(content, "Finaliza el incidente completo. No equivale a liberar únicamente esta unidad. Disponible al estar EN SITIO.", 13f, muted)
-            button(content, "Finalizar incidente") { completeIncident(unit) }.isEnabled = !busy && canComplete(unit) && LiveUnit.error.isBlank()
+            text(content, getString(R.string.cierre_atencion), 18f, ink, true)
+            text(content, getString(R.string.cierre_msg), 13f, muted)
+            button(content, getString(R.string.finalizar_incidente)) { completeIncident(unit) }.isEnabled = !busy && canComplete(unit) && LiveUnit.error.isBlank()
         }
     }
     private fun home(unit: JSONObject) {
         val detail = unit.optJSONObject("incidente_detalle")
         val card = column(content, panel)
-        text(card, if (detail == null) "Sin despacho activo" else "Despacho asignado", 20f, ink, true)
-        text(card, detail?.optString("folio") ?: "En espera de la consola de despacho", 16f, muted)
-        if (detail != null) button(card, "Ver incidente", true) { tab = "Incidente"; renderDashboard(true) }
+        text(card, getString(if (detail == null) R.string.sin_despacho else R.string.despacho_asignado), 20f, ink, true)
+        text(card, detail?.optString("folio") ?: getString(R.string.en_espera), 16f, muted)
+        if (detail != null) button(card, getString(R.string.ver_incidente), true) { tab = "Incidente"; renderDashboard(true) }
         stateButtons(unit)
-        val lat = unit.optDouble("latitud", Double.NaN)
-        val lon = unit.optDouble("longitud", Double.NaN)
-        text(content, "Ubicación reportada al CAD", 18f, ink, true)
-        if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) {
+        val coordinates = UnitRules.coordinates(unit)
+        text(content, getString(R.string.ubicacion_cad), 18f, ink, true)
+        if (coordinates != null) {
+            val (lat, lon) = coordinates
             map = MapView(this).apply {
                 setTileSource(TileSourceFactory.MAPNIK); setMultiTouchControls(true)
                 controller.setZoom(16.0); controller.setCenter(GeoPoint(lat, lon))
-                overlays.add(Marker(this).apply { position = GeoPoint(lat, lon); title = session.code(); setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM) })
+                marker = Marker(this).apply { position = GeoPoint(lat, lon); title = session.code(); setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM) }
+                overlays.add(marker)
             }
             content.addView(map, LinearLayout.LayoutParams(-1, dp(230))); map?.onResume()
-            text(content, "© OpenStreetMap contributors · $lat, $lon", 11f, muted)
-        } else text(content, "La unidad aún no tiene coordenadas reportadas.", 14f, muted)
+            mapCaption = text(content, getString(R.string.map_caption, "$lat", "$lon"), 11f, muted)
+        } else text(content, getString(R.string.sin_coordenadas), 14f, muted)
     }
     private fun incident(unit: JSONObject) {
         val detail = unit.optJSONObject("incidente_detalle")
-        if (detail == null) { text(content, "Sin incidente asignado", 22f, ink, true); return }
+        if (detail == null) { text(content, getString(R.string.sin_incidente), 22f, ink, true); return }
         val card = column(content, panel)
         text(card, detail.optString("folio"), 22f, ink, true)
-        text(card, "PRIORIDAD ${label(detail.optString("prioridad"))}", 15f, Color.rgb(255, 192, 115), true)
-        listOf("tipo_incidente" to "Tipo", "descripcion" to "Descripción", "direccion" to "Dirección", "municipio" to "Municipio", "ciudadano" to "Ciudadano", "telefono" to "Teléfono", "estado" to "Estado del incidente").forEach { (field, title) ->
-            text(card, title.uppercase(), 11f, muted, true); text(card, detail.optString(field).takeUnless { it == "null" || it.isBlank() } ?: "No informado")
+        text(card, getString(R.string.prioridad_fmt, label(detail.optString("prioridad"))), 15f, getColor(R.color.cad_priority), true)
+        listOf("tipo_incidente" to R.string.label_tipo, "descripcion" to R.string.label_descripcion, "direccion" to R.string.label_direccion,
+            "municipio" to R.string.label_municipio, "ciudadano" to R.string.label_ciudadano, "telefono" to R.string.label_telefono,
+            "estado" to R.string.label_estado_incidente).forEach { (field, title) ->
+            text(card, getString(title), 11f, muted, true); text(card, detail.optString(field).takeUnless { it == "null" || it.isBlank() } ?: getString(R.string.no_informado))
         }
         val phone = detail.optString("telefono").filter { it.isDigit() || it == '+' }
-        if (phone.isNotBlank()) button(content, "Llamar al ciudadano") { open(Uri.fromParts("tel", phone, null), Intent.ACTION_DIAL) }
+        if (phone.isNotBlank()) button(content, getString(R.string.llamar_ciudadano)) { open(Uri.fromParts("tel", phone, null), Intent.ACTION_DIAL) }
         val address = listOf(detail.optString("direccion"), detail.optString("municipio")).filter { it.isNotBlank() && it != "null" }.joinToString(", ")
-        if (address.isNotBlank()) button(content, "Cómo llegar", true) { open(Uri.parse("geo:0,0?q=${Uri.encode(address)}")) }
+        if (address.isNotBlank()) button(content, getString(R.string.como_llegar), true) { open("geo:0,0?q=${Uri.encode(address)}".toUri()) }
         val id = incidentId(unit)
-        if (id != null) button(content, "Agregar nota de campo") { fieldNote(id) }.isEnabled = !busy
+        if (id != null) button(content, getString(R.string.agregar_nota)) { fieldNote(id) }.isEnabled = !busy
         stateButtons(unit)
-        text(content, "La consola libera la asignación al terminar el servicio.", 13f, muted)
+        text(content, getString(R.string.consola_libera), 13f, muted)
     }
     private fun incidentId(unit: JSONObject) = unit.optString("incidente_id").takeUnless { it.isBlank() || it == "null" }
     private fun fieldNote(id: String) {
         val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }
-        val field = EditText(this).apply { hint = "Observaciones desde el sitio"; minLines = 3; maxLines = 8; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE }
+        val field = EditText(this).apply { hint = getString(R.string.nota_hint); minLines = 3; maxLines = 8; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE }
         form.addView(field)
-        val errorText = text(form, "", 14f, Color.rgb(220, 70, 50))
-        val dialog = AlertDialog.Builder(this).setTitle("Nota de campo").setView(form).setNegativeButton("Cancelar", null).setPositiveButton("Enviar", null).create()
+        val errorText = text(form, "", 14f, getColor(R.color.cad_error))
+        val dialog = AlertDialog.Builder(this).setTitle(getString(R.string.nota_titulo)).setView(form)
+            .setNegativeButton(getString(R.string.cancelar), null).setPositiveButton(getString(R.string.enviar), null).create()
         dialog.setOnShowListener {
             val send = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             send.setOnClickListener {
                 if (busy) return@setOnClickListener
                 val note = field.text.toString().trim()
-                if (note.isBlank()) { field.error = "Escribe una nota"; return@setOnClickListener }
+                if (note.isBlank()) { field.error = getString(R.string.nota_vacia); return@setOnClickListener }
                 if (LiveUnit.unit?.let(::incidentId) != id) {
-                    errorText.text = "La asignación cambió. Cierra esta nota y revisa el incidente actual."
+                    errorText.text = getString(R.string.nota_asignacion_cambio)
                     return@setOnClickListener
                 }
-                send.isEnabled = false; errorText.text = "Enviando…"
+                send.isEnabled = false; errorText.text = getString(R.string.enviando)
                 dialog.setCancelable(false); dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
                 mutate("/incidents/$id/notes", "POST", JSONObject(IncidentRules.notePayload(note)),
-                    successMessage = "Nota guardada en la bitácora", onError = { error ->
+                    successMessage = getString(R.string.nota_guardada), onError = { error ->
                         if (error is ApiFailure && error.status == 401) dialog.dismiss()
-                        else errorText.text = error.message ?: "No se confirmó el envío. Revisa la bitácora antes de reintentar."
+                        else errorText.text = if (error is ApiFailure) describe(error) else getString(R.string.nota_error)
                     }) { success ->
                     if (success) dialog.dismiss() else {
                         send.isEnabled = true; dialog.setCancelable(true)
@@ -350,20 +479,20 @@ class MainActivity : AppCompatActivity() {
     )
     private fun completeIncident(unit: JSONObject) {
         val id = incidentId(unit) ?: return
-        AlertDialog.Builder(this).setTitle("¿Finalizar el incidente?")
-            .setMessage("Se marcará como RESUELTO el incidente ${unit.optJSONObject("incidente_detalle")?.optString("folio").orEmpty()} completo, no solo la participación de tu unidad. Confirma que la atención terminó y que estás autorizado para cerrarlo. La liberación de la unidad depende de la consola o del backend.")
-            .setNegativeButton("Cancelar", null).setPositiveButton("Finalizar incidente") { _, _ ->
+        AlertDialog.Builder(this).setTitle(getString(R.string.finalizar_titulo))
+            .setMessage(getString(R.string.finalizar_msg, unit.optJSONObject("incidente_detalle")?.optString("folio").orEmpty()))
+            .setNegativeButton(getString(R.string.cancelar), null).setPositiveButton(getString(R.string.finalizar_incidente)) { _, _ ->
                 val current = LiveUnit.unit
                 if (current == null || incidentId(current) != id || !canComplete(current)) {
-                    Toast.makeText(this, "El incidente o su estado cambió. Actualiza antes de finalizar.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, getString(R.string.incidente_cambio), Toast.LENGTH_LONG).show()
                     refresh()
-                } else mutate("/incidents/$id/status", "PATCH", JSONObject(IncidentRules.completionPayload()), successMessage = "Incidente marcado como resuelto")
+                } else mutate("/incidents/$id/status", "PATCH", JSONObject(IncidentRules.completionPayload()), successMessage = getString(R.string.incidente_resuelto))
             }.show()
     }
     private fun history(unit: JSONObject) {
-        text(content, "Historial de asignaciones", 22f, ink, true)
+        text(content, getString(R.string.historial_titulo), 22f, ink, true)
         val entries = unit.optJSONArray("historial_asignaciones")
-        if (entries == null || entries.length() == 0) text(content, "Aún no hay asignaciones registradas.", 15f, muted)
+        if (entries == null || entries.length() == 0) text(content, getString(R.string.historial_vacio), 15f, muted)
         else for (i in entries.length() - 1 downTo 0) {
             val entry = entries.optJSONObject(i) ?: continue
             val card = column(content, panel)
@@ -374,7 +503,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun label(value: String) = value.replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() }
     private fun open(uri: Uri, action: String = Intent.ACTION_VIEW) {
-        try { startActivity(Intent(action, uri)) } catch (_: android.content.ActivityNotFoundException) { Toast.makeText(this, "No hay una aplicación compatible instalada.", Toast.LENGTH_LONG).show() }
+        try { startActivity(Intent(action, uri)) } catch (_: android.content.ActivityNotFoundException) { Toast.makeText(this, getString(R.string.sin_app), Toast.LENGTH_LONG).show() }
     }
     private fun refresh() {
         if (busy || session.token().isBlank()) return
@@ -387,7 +516,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun mutate(path: String, method: String, body: JSONObject, response: Boolean = false,
-        successMessage: String = "Enviado a la consola", onError: ((Exception) -> Unit)? = null, done: (Boolean) -> Unit = {}) {
+        persist: (() -> Unit)? = null, successMessage: String = getString(R.string.enviado_consola),
+        onError: ((Exception) -> Unit)? = null, done: (Boolean) -> Unit = {}) {
         if (busy || session.token().isBlank()) return
         busy = true
         val token = session.token()
@@ -396,7 +526,8 @@ class MainActivity : AppCompatActivity() {
         worker.execute {
             try {
                 val result = CadApi.request(path, token, method, body)
-                if (response) require(JSONObject(result).optBoolean("success")) { "El servidor no confirmó la respuesta al despacho." }
+                if (response) require(JSONObject(result).optBoolean("success")) { getString(R.string.respuesta_no_confirmada) }
+                persist?.invoke()
                 val refreshed = runCatching { CadApi.myUnit(token) }
                 handler.post {
                     if (!isDestroyed && session.token() == token) {
@@ -406,7 +537,7 @@ class MainActivity : AppCompatActivity() {
                         refreshed.onSuccess { LiveUnit.publish(this, it); renderDashboard(true) }.onFailure {
                             if (it is ApiFailure && it.status == 401) failure(it)
                             else {
-                                LiveUnit.error = "La operación se guardó, pero no se pudo actualizar la unidad. Pulsa Actualizar; no repitas el envío."
+                                LiveUnit.error = getString(R.string.operacion_guardada)
                                 renderDashboard(true)
                             }
                         }
@@ -414,14 +545,11 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (error: Exception) {
                 val fresh = if (response && error is ApiFailure && error.status == 409) runCatching { CadApi.myUnit(token) }.getOrNull() else null
+                if (fresh != null && UnitRules.alreadyAnswered(fresh, dispatchKey, (error as? ApiFailure)?.serverMessage)) session.acceptDispatch(dispatchKey)
                 handler.post {
                     if (!isDestroyed && session.token() == token) {
                         busy = false
-                        if (fresh != null) {
-                            if (UnitRules.dispatchKey(fresh) == dispatchKey && fresh.optString("estado") == "ASIGNADA" &&
-                                error.message?.contains("No hay un despacho pendiente", ignoreCase = true) == true) session.acceptDispatch(dispatchKey)
-                            LiveUnit.publish(this, fresh)
-                        }
+                        if (fresh != null) LiveUnit.publish(this, fresh)
                         done(false)
                         if (onError == null || error is ApiFailure && error.status == 401) failure(error)
                         onError?.invoke(error)
@@ -434,9 +562,9 @@ class MainActivity : AppCompatActivity() {
     }
     private fun failure(error: Exception) {
         if (error is ApiFailure && error.status == 401) {
-            stopService(Intent(this, TrackingService::class.java)); session.clear(); LiveUnit.reset(); login("Tu sesión venció. Inicia sesión nuevamente.")
+            stopService(Intent(this, TrackingService::class.java)); session.clear(); LiveUnit.reset(); login(getString(R.string.session_expired_login))
         } else {
-            LiveUnit.error = error.message ?: "No fue posible conectar con el CAD."
+            LiveUnit.error = describe(error)
             Toast.makeText(this, LiveUnit.error, Toast.LENGTH_LONG).show(); renderDashboard()
         }
     }
